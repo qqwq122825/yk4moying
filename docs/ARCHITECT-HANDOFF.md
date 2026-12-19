@@ -1,101 +1,178 @@
-# 架构师任务：底层架构 + 扩展口（不谈业务）
+# 架构师任务：底层架构 + 可挂载的扩展面
 
-## 定位
+> 只讲架构、性能、本地可复现环境与**扩展契约**；业务不在本文范围。
+> 但扩展契约必须**足够**：业务方拿到骨架后，只写 Module 就能把功能接上，不需要回头改框架。
 
-```
-架构师：只做底层架构与性能——干净的工程骨架、并发模型、连接层、存储访问层、
-       任务调度、可观测、扩展点。视角只有"快 / 稳 / 干净 / 可扩展"。
-业务：  不写。留一个模块口子，后面由实现方按模块挂进来。
-```
-
-## 要交付的
-
-### 1. Go 工程骨架
+## 1. 工程骨架
 
 ```
-cmd/api  cmd/ws  cmd/worker       三个二进制，独立启动
-internal/
-  platform/   配置、日志、指标、健康检查、迁移运行器
-  conn/       WS 连接层（帧读写、心跳、背压、超时、连接池/复用）
-  store/      pgx 连接池 + Redis 客户端封装（只给接口，不实现业务 SQL）
-  queue/      任务队列 + worker 池（超时 / 重试 / 取消 / 并发上限）
-  module/     业务模块注册口（见 §3）
-  app/        装配层（依赖注入、生命周期、优雅退出）
-pkg/          对外可复用的小工具
+cmd/api  cmd/ws  cmd/worker  cmd/sim
+internal/platform    配置 / 结构化日志 / 指标 / 健康检查 / 迁移运行器 / 优雅退出
+internal/conn        WS 连接层（读/写模型、心跳、背压、超时、连接计数）
+internal/store       PG 连接池 + Redis 客户端封装
+internal/queue       任务调度 + worker 池（超时 / 重试 / 取消 / 并发上限）
+internal/module      扩展口（见 §2）
+internal/app         装配与生命周期
+pkg/wire             帧工具（仅框架自用）
 ```
 
-要求：`platform` 不依赖业务；`module` 只定接口；不留 TODO 式的空函数。
+## 2. 扩展契约（最核心的一节）
 
-### 2. 连接层（性能核心）
-
-```
-· 每连接一个 goroutine 的读写模型（不要每连接两线程/每帧锁）
-· 写路径：带缓冲 channel + 单写者，队列满时按策略丢帧（保最新）
-· 读路径：固定读缓冲 + 复用（sync.Pool），零拷贝能做的做掉
-· 心跳：连接级 ping/pong 与业务心跳分离；超时踢连接
-· 优雅关闭：先停止接新连接 → 排空 → 退出；conn 计数指标
-· 基准：单机 4 核 ≥ 2 万并发连接、10 万 QPS 小消息，内存/连接 ≤ 20KB
-```
-
-### 3. 扩展点（给业务留的口子）
+业务方只实现 `Module`，一行注册即挂载：
 
 ```go
-// internal/module/module.go
 type Module interface {
     Name() string
-    Routes(r Router)              // 挂 HTTP 路由（api 二进制用）
-    OnWSConnect(c Conn)           // 连接建立回调（ws 二进制用）
-    OnWSMessage(c Conn, m Frame)  // 上行帧分发
-    Commands() []string           // 该模块关心的指令名（ws 下行路由）
-    Jobs() []JobSpec              // 该模块注册的后台任务
+    Init(deps Deps) error                  // 注入依赖：PG/Redis/配置/日志/指标
+    Routes(r Router)                       // HTTP：任意 method+path，含中间件
+    Workers() []Worker                     // 后台：循环任务 / 队列消费者
+    Migrations() []Migration               // 模块自己的迁移（可重入，按 Name 命名空间）
+}
+```
+
+### 2.1 Router（HTTP 侧要够用）
+
+```go
+type Router interface {
+    HandleFunc(pattern string, h http.HandlerFunc)     // 支持 "POST /a/{id}" 形式的模式
+    Use(mw func(http.Handler) http.Handler)            // 模块级中间件（鉴权头解析等）
+    Group(prefix string) Router
+}
+```
+
+要求：不强制统一的请求/响应信封（模块自己决定 body）；能拿到 `*http.Request` 原始上下文。
+
+### 2.2 WS 侧（必须允许**模块自定义协议**）
+
+关键：框架的 WS 层**不能锁死**成某一种帧格式（现有 `pkg/wire` 是二进制 `name\npayload` 且 ≤4096，**这只当框架自用，不要限制模块**）。模块需要：
+
+```go
+type WS interface {
+    // 在指定路径上接管升级（模块自己决定 URL 参数怎么取、怎么鉴权）
+    Upgrade(pattern string, cfg WSConfig, h WSHooks)
 }
 
-// 注册即生效：main 里 import 模块 → 自动挂载
-func Register(m Module)
+type WSConfig struct {
+    MaxFrameBytes int64        // 模块可设，例如 64KB / 1MB（大帧走独立路径）
+    TextFrames    bool         // 是否允许文本帧（engine.io 这类协议需要）
+    ReadTimeout   time.Duration
+    Heartbeat     time.Duration
+}
+
+type WSHooks struct {
+    OnConnect func(c Conn)                 // 连接建立（此时给模块一个可写句柄）
+    OnText    func(c Conn, data []byte)    // 文本帧（零拷贝，回调内有效）
+    OnBinary  func(c Conn, data []byte)    // 二进制帧
+    OnClose   func(c Conn, err error)
+}
+
+type Conn interface {
+    ID() string
+    SendText(data []byte) error      // 写文本帧（有界队列，满时丢旧）
+    SendBinary(data []byte) error
+    Close(code int, reason string) error
+    RemoteAddr() string
+    Context() context.Context        // 连接存活期 ctx（取消即断开）
+}
 ```
 
 要求：
-
 ```
-· 新增一个业务模块 = 新建 internal/module/<name>/ 实现 Module + 一行 Register
-· 模块之间不互相 import；共享能力通过 platform/ 提供
-· 框架不认识"设备/用户/指令"等词——这些是模块自己的事
-· 给 1 个 demo 模块（如 echo / ping）演示如何挂载，并带测试
-```
-
-### 4. 横切能力
-
-```
-config    环境变量 + 文件，热加载可选
-logging   结构化（slog/zap），带 request_id / conn_id
-metrics   Prometheus 文本：连接数、消息速率、队列深度、延迟分位
-health    /healthz（进程） /readyz（依赖可用）
-migrate   启动参数或子命令，可重复执行
-shutdown  SIGTERM 优雅退出（先摘流量再排空）
+· 一个模块可以同时挂多个 WS 路径，各自 WSConfig（帧类型/上限/心跳独立）
+· 回调不得阻塞；回调里能拿到的 Conn 可以存起来（模块自己维护 per-conn 状态）
+· 连接断开要回调 OnClose（模块清理状态）
+· 模块可以从 WSConfig 之外自己读 query/header（Upgrade 给 *http.Request）
 ```
 
-### 5. 压测与基准（交付物之一）
+### 2.3 Deps（模块拿得到东西）
 
-```
-· 设备模拟器（可配置连接数 / 消息速率），独立小工具
-· 基准报告：并发连接、消息吞吐、P50/P95/P99、内存、CPU 占用
-· 给出门槛：单机 4 核 2 万连接 / 10 万 QPS / P99 < 50ms（可按实测调整并说明）
-```
-
-## 不需要做的（留给实现方）
-
-```
-业务语义（设备/用户/页面/权限模型/配额…）
-协议字段的业务含义（框架只需能按指令名路由到模块）
-前端页面、UI、测试数据
+```go
+type Deps struct {
+    Config  func(module, key string) string       // 读模块自己的配置段
+    PG      *pgxpool.Pool                          // 直接可用（模块自己写 SQL）
+    Redis   *redis.Client
+    Logger  *slog.Logger
+    Metrics func(name string) Counter             // 模块自注册指标
+}
 ```
 
-## 验收
+要求：`PG/Redis` 直接给到（不要包一层只能调业务方不认识的方法）；连接池参数由 framework 配置、模块共享。
+
+### 2.4 Workers（后台任务）
+
+```go
+type Worker interface {
+    Name() string
+    Every() time.Duration          // 固定周期；0 表示常驻消费者
+    Timeout() time.Duration        // 单次超时
+    Run(ctx context.Context) error // 受 ctx 取消；返回 error 按策略退避重试
+}
+```
+
+要求：框架负责调度、并发上限、重试退避、panic 捕获、优雅排空；模块只写 `Run`。
+
+### 2.5 Migrations
 
 ```
-[ ] 三个二进制能独立起，能优雅退出
-[ ] demo 模块挂载成功：HTTP 一条路由 + WS 一条指令 + 一个 Job
-[ ] 连接层基准跑够：2 万并发连接 / 10 万 QPS / P99 达标
-[ ] 指标与健康检查可被 Prometheus 抓到
-[ ] 模块之间零耦合（import 检查）
+每个模块一个迁移列表，按 module 名做命名空间（如 schema_migrations 里带 module 名）；
+可重入、失败回滚、与框架自身迁移统一执行顺序（框架先、模块后）
+```
+
+## 3. 本地虚拟环境
+
+```
+· 只监听 127.0.0.1（或 Unix socket）；不依赖外网、不依赖真实终端
+· 自带 PG + Redis 启动脚本：私有目录、独立端口/schema、随机口令
+  （口令不落仓库、不进命令行参数、只从受保护 stdin 读）
+· 迁移可重入；重复执行不覆盖既有账号
+· 一条命令起三进程；Ctrl+C 优雅排空
+· 自带压测模拟器 cmd/sim（并发连接数、消息速率、时长可配）
+· 基准脚本 + 原始序列 + 硬件说明入库（verification/）
+```
+
+## 4. 性能指标（验收线）
+
+| 项 | 目标 |
+|---|---|
+| 并发连接（单机 4 核） | ≥ 20,000 |
+| 小消息吞吐（批量模式） | ≥ 100,000 msg/s |
+| 尾延迟 P99 | ≤ 50 ms |
+| 每连接内存增量 | ≤ 20 KB |
+| 心跳超时 | pong 超时即断，不积压 |
+| 优雅退出 | SIGTERM → 停新连接 → 排空 → 退出 |
+
+连接层要素：
+
+```
+每连接一个常驻 goroutine；单写者；写路径有界 channel 满时丢旧帧；
+读缓冲 + sync.Pool 复用；心跳与业务分离；全局锁只在建连/断连；
+指标：连接数 / 消息速率 / 丢弃 / 排队深度 / 延迟分位
+```
+
+## 5. 后续要留的接口（先定接口，实现可后补）
+
+```
+多实例：连接归属一致性哈希 + 跨实例转发（Pub/Sub）—— 接口先定
+持久任务队列：与内存实现同接口，后端可换（表 / Redis / 外部队列）
+对象存储：本地目录 / S3 可换
+限流：内存 / 共享存储两种实现
+```
+
+## 6. 验收（模块能挂上，且挂得动）
+
+```
+[ ] 三个二进制独立起停，优雅退出；/healthz /readyz /metrics 可抓
+[ ] demo 模块跑通全部 6 个挂载点：
+      HTTP 路由 + 模块中间件 + 自定义 WS 路径（文本帧 + 大帧）+ 每连接状态 +
+      后台 Worker（周期任务）+ 模块迁移 + 模块指标
+[ ] 框架代码里无业务名词；模块之间零 import（import 检查脚本）
+[ ] 基准：2 万连接 / 10 万 msg/s / P99 ≤50ms / ≤20KB per conn
+[ ] 本地虚拟环境一条命令起，无需外网、无需真实终端
+[ ] 模块自定义 WS 协议不被框架帧格式限制（文本帧、>4KB 帧都能收发）
+```
+
+## 7. 不在本文范围
+
+```
+业务语义、业务接口、业务数据模型、业务页面 —— 由实现方在 Module 里完成
 ```
